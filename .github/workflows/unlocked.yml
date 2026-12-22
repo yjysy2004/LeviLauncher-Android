@@ -131,8 +131,28 @@ jobs:
       - name: Grant Execute Permission to gradlew
         run: chmod +x ./gradlew
 
+      - name: Configure Maven Central mirror
+        run: |
+          cat > /tmp/init-mirror.gradle <<'EOF'
+          def centralMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven {
+                      name = 'CentralMirror'
+                      url = uri(centralMirror)
+                  }
+              }
+              settings.dependencyResolutionManagement.repositories {
+                  maven {
+                      name = 'CentralMirror'
+                      url = uri(centralMirror)
+                  }
+              }
+          }
+          EOF
+
       - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+        run: ./gradlew assembleRelease --no-daemon --stacktrace --init-script /tmp/init-mirror.gradle
 
       - name: Sign Release APK
         run: |
