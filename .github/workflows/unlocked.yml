@@ -118,7 +118,8 @@ jobs:
           javac --release 11 -cp "$SDK/platforms/android-36/android.jar" \
             -d /tmp/discord-shim/classes \
             /tmp/discord-shim/src/com/discord/socialsdk/DiscordSocialSdkInit.java
-          (cd /tmp/discord-shim/classes && jar cf ../classes.jar .)
+          (cd /tmp/discord-shim/classes && jar cf /tmp/discord-shim/aar/classes.jar .)
+          jar tf /tmp/discord-shim/aar/classes.jar | grep -q '^com/discord/socialsdk/DiscordSocialSdkInit.class$'
           mv /tmp/libdiscord_partner_sdk.so /tmp/discord-shim/aar/jni/arm64-v8a/
           cat > /tmp/discord-shim/aar/AndroidManifest.xml <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
