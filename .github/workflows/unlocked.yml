@@ -120,6 +120,7 @@ jobs:
               (cd /tmp/discord-aar/classes && jar xf "$out" com/discord)
             fi
           done
+          rm -f /tmp/discord-aar/classes/com/discord/socialsdk/R.class
           (cd /tmp/discord-aar/classes && jar cf ../classes.jar com)
           mv /tmp/libdiscord_partner_sdk.so /tmp/discord-aar/jni/arm64-v8a/
           cat > /tmp/discord-aar/AndroidManifest.xml <<'XML'
