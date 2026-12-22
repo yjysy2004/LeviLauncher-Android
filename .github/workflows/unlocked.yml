@@ -1,0 +1,159 @@
+name: Unlocked CI
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: "recursive"
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v6
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Accept Licenses
+        run: yes | sdkmanager --licenses
+
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-36" "build-tools;35.0.0" "cmake;3.22.1"
+
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "2.9.9"
+          actions-cache-folder: ".xmake-cache"
+          actions-cache-key: "ubuntulinux-ci"
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+
+      - name: Prepare google-services.json
+        run: |
+          set -euo pipefail
+          mkdir -p app
+          cat > app/google-services.json <<'JSON'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "ci-placeholder",
+              "storage_bucket": "ci-placeholder.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                  "android_client_info": {
+                    "package_name": "org.levimc.launcher"
+                  }
+                },
+                "oauth_client": [],
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyCIOnlyPlaceholderKey"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          JSON
+
+      - name: Prepare Discord SDK AAR from upstream release APK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK" ]; then
+            echo "::error::Android SDK path is not set"
+            exit 1
+          fi
+          mkdir -p app/libs
+
+          # Discord's Social SDK is proprietary and is not checked into this repo.
+          # Recover both its native library and its Java classes from the public
+          # upstream release APK, pinned by checksum.
+          curl -fsSL --retry 3 -o /tmp/upstream-release.apk \
+            https://github.com/LiteLDev/LeviLauncher-Android/releases/download/v1.7.8/LeviLauncher-v1.7.8-release.apk
+          unzip -j -o /tmp/upstream-release.apk 'lib/arm64-v8a/libdiscord_partner_sdk.so' -d /tmp
+          printf '%s  %s\n' \
+            '3ea9205cbab2074209ca7658187b50b748226657c7b5ba8266e435a1dfee7095' \
+            '/tmp/libdiscord_partner_sdk.so' | sha256sum --check --status
+
+          curl -fsSL --retry 3 -o /tmp/dex-tools.zip \
+            https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-tools-v2.4.zip
+          printf '%s  %s\n' \
+            'ee7c45eb3c1d2474a6145d8d447e651a736a22d9664b6d3d3be5a5a817dda23a' \
+            '/tmp/dex-tools.zip' | sha256sum --check --status
+
+          rm -rf /tmp/dex-tools /tmp/discord-aar
+          unzip -q -o /tmp/dex-tools.zip -d /tmp/dex-tools
+          mkdir -p /tmp/discord-aar/dex /tmp/discord-aar/classes /tmp/discord-aar/jni/arm64-v8a
+          unzip -j -o /tmp/upstream-release.apk 'classes*.dex' -d /tmp/discord-aar/dex
+
+          for dex in /tmp/discord-aar/dex/classes*.dex; do
+            out="/tmp/discord-aar/$(basename "$dex").jar"
+            bash /tmp/dex-tools/dex-tools-v2.4/d2j-dex2jar.sh -f -o "$out" "$dex"
+            if jar tf "$out" | grep -q '^com/discord/'; then
+              (cd /tmp/discord-aar/classes && jar xf "$out" com/discord)
+            fi
+          done
+          (cd /tmp/discord-aar/classes && jar cf ../classes.jar com)
+          mv /tmp/libdiscord_partner_sdk.so /tmp/discord-aar/jni/arm64-v8a/
+          cat > /tmp/discord-aar/AndroidManifest.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.discord.socialsdk" />
+          XML
+          (cd /tmp/discord-aar && zip -q -r "$GITHUB_WORKSPACE/app/libs/discord_partner_sdk.aar" \
+            AndroidManifest.xml classes.jar jni)
+
+      - name: Grant Execute Permission to gradlew
+        run: chmod +x ./gradlew
+
+      - name: Build Release APK
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Sign Release APK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          BT="$SDK/build-tools/35.0.0"
+          keytool -genkeypair -keystore /tmp/unlocked.keystore \
+            -storepass unlocked -keypass unlocked -alias unlocked \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=LeviLauncher Unlocked"
+          "$BT/zipalign" -p -f 4 app/build/outputs/apk/release/app-release-unsigned.apk /tmp/aligned.apk
+          "$BT/apksigner" sign --ks /tmp/unlocked.keystore \
+            --ks-pass pass:unlocked --key-pass pass:unlocked --ks-key-alias unlocked \
+            --out LeviLauncher-Unlocked.apk /tmp/aligned.apk
+          "$BT/apksigner" verify --verbose --print-certs LeviLauncher-Unlocked.apk
+          ls -lh LeviLauncher-Unlocked.apk
+
+      - name: Upload Unlocked APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: LeviLauncher-Unlocked-apk
+          path: LeviLauncher-Unlocked.apk
+          if-no-files-found: error

@@ -34,41 +34,43 @@ jobs:
           fetch-depth: 0
           submodules: "recursive"
 
-      - name: Setup Java JDK
-        uses: actions/setup-java@v6
-        with:
-          java-version: "21"
-          distribution: temurin
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools
-
-      - name: Accept Licenses
-        run: yes | sdkmanager --licenses
-
-      - name: Install SDK packages
-        run: sdkmanager "platforms;android-36" "build-tools;35.0.0" "cmake;3.22.1"
-
-      - name: Setup Xmake
-        uses: xmake-io/github-action-setup-xmake@v1
-        with:
-          xmake-version: "2.9.9"
-          actions-cache-folder: ".xmake-cache"
-          actions-cache-key: "ubuntulinux-ci"
-
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r28c
-          link-to-sdk: true
-
-      - name: Prepare google-services.json
+      - name: Download Discord Social SDK
+        env:
+          GH_TOKEN: ${{ secrets.DISCORD_SDK_TOKEN }}
+          DISCORD_SDK_REPOSITORY: ${{ vars.DISCORD_SDK_REPOSITORY }}
         run: |
           set -euo pipefail
-          mkdir -p app
-          cat > app/google-services.json <<'JSON'
+
+          if [ -z "${GH_TOKEN:-}" ] || [ -z "${DISCORD_SDK_REPOSITORY:-}" ]; then
+            echo "::error::Configure the DISCORD_SDK_REPOSITORY Actions variable and DISCORD_SDK_TOKEN Actions secret."
+            exit 1
+          fi
+
+          mkdir -p app/libs
+          gh release download 'discord-sdk-1.10.19337' \
+            --repo "$DISCORD_SDK_REPOSITORY" \
+            --pattern 'discord_partner_sdk.aar' \
+            --dir app/libs \
+            --clobber
+
+          if ! printf '%s  %s\n' \
+            'b1b2491f1e1848c79fd6f1986d5aa1e0c8019e88a6e62c7be06b89e8e4870933' \
+            'app/libs/discord_partner_sdk.aar' | sha256sum --check --status; then
+            echo "::error::The Discord SDK AAR does not match the pinned 1.10.19337 build."
+            exit 1
+          fi
+
+      - name: Prepare google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "HAS_GOOGLE_SERVICES=false" >> "$GITHUB_ENV"
+            echo "GOOGLE_SERVICES_JSON_BASE64 is not configured; using a CI-only Firebase placeholder for compile checks."
+            mkdir -p app
+            cat > app/google-services.json <<'JSON'
           {
             "project_info": {
               "project_number": "000000000000",
@@ -99,65 +101,195 @@ jobs:
             "configuration_version": "1"
           }
           JSON
-
-      - name: Prepare Discord SDK shim
-        run: |
-          set -euo pipefail
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          if [ -z "$SDK" ]; then
-            echo "::error::Android SDK path is not set"
-            exit 1
+            exit 0
           fi
-          mkdir -p app/libs
 
-          # The Discord Social SDK is proprietary and not vendored in this repo.
-          # Take its native library from the public upstream release APK and pair it
-          # with the tiny compile-time shim under tools/discord-sdk-shim.
-          curl -fsSL -o /tmp/upstream-release.apk \
-            https://github.com/LiteLDev/LeviLauncher-Android/releases/download/v1.7.8/LeviLauncher-v1.7.8-release.apk
-          unzip -j -o /tmp/upstream-release.apk 'lib/arm64-v8a/libdiscord_partner_sdk.so' -d /tmp
-          printf '%s  %s\n' \
-            '3ea9205cbab2074209ca7658187b50b748226657c7b5ba8266e435a1dfee7095' \
-            '/tmp/libdiscord_partner_sdk.so' | sha256sum --check --status
+          mkdir -p app
+          printf '%s' "${GOOGLE_SERVICES_JSON_BASE64}" | base64 --decode > app/google-services.json
+          python3 -m json.tool app/google-services.json > /dev/null
+          python3 - <<'PY'
+          import json
+          import sys
 
-          rm -rf /tmp/discord-shim
-          mkdir -p /tmp/discord-shim/classes /tmp/discord-shim/aar/jni/arm64-v8a
-          javac --release 11 -cp "$SDK/platforms/android-36/android.jar" \
-            -d /tmp/discord-shim/classes $(find tools/discord-sdk-shim -name '*.java')
-          (cd /tmp/discord-shim/classes && jar cf ../aar/classes.jar .)
-          mv /tmp/libdiscord_partner_sdk.so /tmp/discord-shim/aar/jni/arm64-v8a/
-          cat > /tmp/discord-shim/aar/AndroidManifest.xml <<'XML'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.discord.socialsdk" />
-          XML
-          (cd /tmp/discord-shim/aar && zip -q -r "$GITHUB_WORKSPACE/app/libs/discord_partner_sdk.aar" \
-            AndroidManifest.xml classes.jar jni)
+          expected = "org.levimc.launcher"
+          with open("app/google-services.json", encoding="utf-8") as fp:
+              data = json.load(fp)
+
+          package_names = {
+              client.get("client_info", {})
+              .get("android_client_info", {})
+              .get("package_name")
+              for client in data.get("client", [])
+          }
+          if expected not in package_names:
+              actual = ", ".join(sorted(name for name in package_names if name)) or "<none>"
+              print(
+                  f"google-services.json package_name mismatch: expected {expected}, got {actual}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+          echo "HAS_GOOGLE_SERVICES=true" >> "$GITHUB_ENV"
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v6
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Accept Licenses
+        run: yes | sdkmanager --licenses
+
+      - name: Install Build Tools 35.0.0
+        run: sdkmanager "build-tools;35.0.0"
+
+      - name: Verify installed SDK Packages
+        run: sdkmanager --list
+
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "2.9.9"
+          actions-cache-folder: ".xmake-cache"
+          actions-cache-key: "ubuntulinux-ci"
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
 
       - name: Grant Execute Permission to gradlew
         run: chmod +x ./gradlew
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+      - name: Inject API Keys
+        env:
+          CF_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+        run: echo "curseforge.api_key=${CF_API_KEY}" >> local.properties
 
-      - name: Sign Release APK
-        run: |
-          set -euo pipefail
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          BT="$SDK/build-tools/35.0.0"
-          keytool -genkeypair -keystore /tmp/unlocked.keystore \
-            -storepass unlocked -keypass unlocked -alias unlocked \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=LeviLauncher Unlocked"
-          "$BT/zipalign" -p -f 4 app/build/outputs/apk/release/app-release-unsigned.apk /tmp/aligned.apk
-          "$BT/apksigner" sign --ks /tmp/unlocked.keystore \
-            --ks-pass pass:unlocked --key-pass pass:unlocked --ks-key-alias unlocked \
-            --out LeviLauncher-Unlocked.apk /tmp/aligned.apk
-          "$BT/apksigner" verify --verbose --print-certs LeviLauncher-Unlocked.apk
-          ls -lh LeviLauncher-Unlocked.apk
+      - name: Build Debug, Beta and Unsigned Release APKs
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        run: ./gradlew assembleDebug assembleBeta assembleRelease
 
-      - name: Upload Unlocked APK
+      - name: Compile Debug Without Firebase Secrets
+        if: env.HAS_GOOGLE_SERVICES == 'false'
+        run: ./gradlew :app:compileDebugKotlin :app:compileDebugJavaWithJavac
+
+      - name: App Unit Tests
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Upload Debug APK
+        if: env.HAS_GOOGLE_SERVICES == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: LeviLauncher-Unlocked-apk
-          path: LeviLauncher-Unlocked.apk
+          name: LeviLauncher-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload R8 mappings
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LeviLauncher-r8-mappings-${{ github.sha }}
+          path: |
+            app/build/outputs/mapping/debug/
+            app/build/outputs/mapping/beta/
+            app/build/outputs/mapping/release/
           if-no-files-found: error
+
+      - name: Upload Unsigned Release APK
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LeviLauncher-release-unsigned-apk
+          path: app/build/outputs/apk/release/*-unsigned.apk
+
+      - name: Upload Beta APK
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LeviLauncher-beta-apk
+          path: app/build/outputs/apk/beta/*.apk
+
+      - name: Sign Release APK
+        if: env.HAS_GOOGLE_SERVICES == 'true' && startsWith(github.ref, 'refs/tags/')
+        uses: kevin-david/zipalign-sign-android-release@v2
+        id: sign_app
+        with:
+          releaseDirectory: app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY_STORE }}
+          alias: ${{ secrets.SIGNING_KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          zipAlign: true
+        env:
+          BUILD_TOOLS_VERSION: "35.0.0"
+
+      - name: Rename APK with tag
+        if: env.HAS_GOOGLE_SERVICES == 'true' && startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG=${GITHUB_REF_NAME}
+          SIGNED_APK="${{ steps.sign_app.outputs.signedReleaseFile }}"
+          APK_DST="LeviLauncher-${TAG}-release.apk"
+          cp "$SIGNED_APK" "$APK_DST"
+          echo "Signed APK renamed to $APK_DST"
+
+      - name: Upload Signed APK Artifact
+        if: env.HAS_GOOGLE_SERVICES == 'true' && startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v7
+        with:
+          name: LeviLauncher-${{ github.ref_name }}-release.apk
+          path: LeviLauncher-${{ github.ref_name }}-release.apk
+
+      - name: Generate GitHub release notes
+        if: env.HAS_GOOGLE_SERVICES == 'true' && startsWith(github.ref, 'refs/tags/')
+        run: python3 scripts/render_release_notes.py resources/launcher/changelog.json release-notes.md
+
+      - name: Release APK to GitHub Releases
+        if: env.HAS_GOOGLE_SERVICES == 'true' && startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: LeviLauncher-${{ github.ref_name }}-release.apk
+          body_path: release-notes.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Discord
+        if: env.HAS_GOOGLE_SERVICES == 'true' && startsWith(github.ref, 'refs/tags/')
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          APK_URL: "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/LeviLauncher-${{ github.ref_name }}-release.apk"
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          EMBED_TITLE="🚀 LeviLauncher Update!"
+          EMBED_DESC="A new version of **LeviLauncher for Android** is ready."
+          EMBED_COLOR=5814783
+          THUMB_URL='https://avatars.githubusercontent.com/u/78095377?s=200&v=4'
+
+          curl -H "Content-Type: application/json" \
+          -d "{
+            \"embeds\": [{
+              \"title\": \"$EMBED_TITLE\",
+              \"description\": \"$EMBED_DESC\",
+              \"color\": $EMBED_COLOR,
+              \"thumbnail\": { \"url\": \"$THUMB_URL\" },
+              \"fields\": [
+                {
+                  \"name\": \"📦 Version\",
+                  \"value\": \"\`$TAG_NAME\`\",
+                  \"inline\": true
+                },
+                {
+                  \"name\": \"🔗 Download\",
+                  \"value\": \"[**Click here to download APK**]($APK_URL)\",
+                  \"inline\": true
+                }
+              ]
+            }]
+          }" \
+          "$DISCORD_WEBHOOK"
