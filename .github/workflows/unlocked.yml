@@ -82,7 +82,7 @@ jobs:
           }
           JSON
 
-      - name: Prepare Discord SDK AAR from upstream release APK
+      - name: Prepare Discord SDK shim
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -92,9 +92,10 @@ jobs:
           fi
           mkdir -p app/libs
 
-          # Discord's Social SDK is proprietary and is not checked into this repo.
-          # Recover both its native library and its Java classes from the public
-          # upstream release APK, pinned by checksum.
+          # Discord integration is disabled in discord.properties (application_id=0),
+          # so only a compile-time shell class is needed. The real native library is
+          # still required by libgxcore.so; take it from the public upstream release
+          # APK, pinned by checksum.
           curl -fsSL --retry 3 -o /tmp/upstream-release.apk \
             https://github.com/LiteLDev/LeviLauncher-Android/releases/download/v1.7.8/LeviLauncher-v1.7.8-release.apk
           unzip -j -o /tmp/upstream-release.apk 'lib/arm64-v8a/libdiscord_partner_sdk.so' -d /tmp
@@ -102,32 +103,28 @@ jobs:
             '3ea9205cbab2074209ca7658187b50b748226657c7b5ba8266e435a1dfee7095' \
             '/tmp/libdiscord_partner_sdk.so' | sha256sum --check --status
 
-          curl -fsSL --retry 3 -o /tmp/dex-tools.zip \
-            https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-tools-v2.4.zip
-          printf '%s  %s\n' \
-            'ee7c45eb3c1d2474a6145d8d447e651a736a22d9664b6d3d3be5a5a817dda23a' \
-            '/tmp/dex-tools.zip' | sha256sum --check --status
+          rm -rf /tmp/discord-shim
+          mkdir -p /tmp/discord-shim/src/com/discord/socialsdk \
+            /tmp/discord-shim/classes /tmp/discord-shim/aar/jni/arm64-v8a
+          cat > /tmp/discord-shim/src/com/discord/socialsdk/DiscordSocialSdkInit.java <<'JAVA'
+          package com.discord.socialsdk;
 
-          rm -rf /tmp/dex-tools /tmp/discord-aar
-          unzip -q -o /tmp/dex-tools.zip -d /tmp/dex-tools
-          mkdir -p /tmp/discord-aar/dex /tmp/discord-aar/classes /tmp/discord-aar/jni/arm64-v8a
-          unzip -j -o /tmp/upstream-release.apk 'classes*.dex' -d /tmp/discord-aar/dex
+          import android.app.Activity;
 
-          for dex in /tmp/discord-aar/dex/classes*.dex; do
-            out="/tmp/discord-aar/$(basename "$dex").jar"
-            bash /tmp/dex-tools/dex-tools-v2.4/d2j-dex2jar.sh -f -o "$out" "$dex"
-            if jar tf "$out" | grep -q '^com/discord/'; then
-              (cd /tmp/discord-aar/classes && jar xf "$out" com/discord)
-            fi
-          done
-          rm -f /tmp/discord-aar/classes/com/discord/socialsdk/R.class
-          (cd /tmp/discord-aar/classes && jar cf ../classes.jar com)
-          mv /tmp/libdiscord_partner_sdk.so /tmp/discord-aar/jni/arm64-v8a/
-          cat > /tmp/discord-aar/AndroidManifest.xml <<'XML'
+          public class DiscordSocialSdkInit {
+              public static void setEngineActivity(Activity activity) {}
+          }
+          JAVA
+          javac --release 11 -cp "$SDK/platforms/android-36/android.jar" \
+            -d /tmp/discord-shim/classes \
+            /tmp/discord-shim/src/com/discord/socialsdk/DiscordSocialSdkInit.java
+          (cd /tmp/discord-shim/classes && jar cf ../classes.jar .)
+          mv /tmp/libdiscord_partner_sdk.so /tmp/discord-shim/aar/jni/arm64-v8a/
+          cat > /tmp/discord-shim/aar/AndroidManifest.xml <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.discord.socialsdk" />
           XML
-          (cd /tmp/discord-aar && zip -q -r "$GITHUB_WORKSPACE/app/libs/discord_partner_sdk.aar" \
+          (cd /tmp/discord-shim/aar && zip -q -r "$GITHUB_WORKSPACE/app/libs/discord_partner_sdk.aar" \
             AndroidManifest.xml classes.jar jni)
 
       - name: Grant Execute Permission to gradlew
